@@ -30,6 +30,7 @@ jobs:
       - name: Test Formicary
         run: |
           bash -n deploy/update-formicary.sh
+          bash -n deploy/trigger-formicary-update.sh
           cargo +1.94.1 test --locked
       - name: Package Linux release
         env:
@@ -70,6 +71,7 @@ jobs:
           name: formicary-linux-x86_64
           path: release/
       - name: Publish the tested master commit
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -90,3 +92,25 @@ jobs:
             gh release upload "$tag" "$archive" --repo "$GITHUB_REPOSITORY" --clobber
             gh release upload "$tag" "$manifest" --repo "$GITHUB_REPOSITORY" --clobber
           fi
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+      - name: Trigger and verify the production update
+        if: steps.release.outputs.published == 'true'
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.FORMICARY_DEPLOY_SSH_KEY }}
+          DEPLOY_TARGET: ${{ vars.FORMICARY_SSH_TARGET }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.FORMICARY_SSH_KNOWN_HOSTS }}
+        run: |
+          : "${DEPLOY_KEY:?Configure FORMICARY_DEPLOY_SSH_KEY}"
+          : "${DEPLOY_TARGET:?Configure FORMICARY_SSH_TARGET}"
+          : "${DEPLOY_KNOWN_HOSTS:?Configure FORMICARY_SSH_KNOWN_HOSTS}"
+          umask 077
+          ssh_files=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_files"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$ssh_files/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_files/known_hosts"
+          unset DEPLOY_KEY
+          ssh -nT -i "$ssh_files/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_files/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -- "$DEPLOY_TARGET" "deploy $GITHUB_SHA"
