@@ -2,6 +2,7 @@ mod api;
 pub mod app;
 mod auth;
 pub mod chamber;
+mod deployment;
 mod github_auth;
 mod http_types;
 mod migrations;

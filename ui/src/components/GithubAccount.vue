@@ -13,7 +13,7 @@ const { account, busy, error, update } = props.authorization
       <button v-else-if="account?.status === 'disconnected'" class="refresh-button" type="button" :disabled="disabled || busy" @click="update('POST')">{{ busy ? '正在获取授权码…' : '登录 GitHub' }}</button>
       <button v-else-if="!account && error" class="inline-link" type="button" :disabled="disabled || busy" @click="update('GET')">重试</button>
     </div>
-    <p v-if="account?.status === 'unconfigured'">管理员需在服务器设置 <code>FORMICARY_GITHUB_CLIENT_ID</code>。</p>
+    <p v-if="account?.status === 'unconfigured'">请在控制台的「集成设置」中填写 GitHub App Client ID。</p>
     <template v-if="account?.status === 'pending'">
       <p>请在 GitHub 输入授权码 <strong class="github-device-code">{{ account.user_code }}</strong></p>
       <p><a class="inline-link" :href="account.verification_url" target="_blank" rel="noopener noreferrer">打开 GitHub 授权页面 ↗</a></p>

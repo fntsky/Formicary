@@ -10,7 +10,7 @@
 
 1. 在 GitHub 注册一个 **GitHub App**，启用 **Device Flow**，将仓库的 **Contents** 权限设为 **Read-only**。无需配置回调地址或客户端密钥。 [GitHub App 注册文档](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
 2. 将这个 App 安装到私有仓库所属的个人账号或组织，选择要导入的仓库。登录 GitHub 的账号也需要拥有这些仓库的读取权限。 [GitHub App 用户授权说明](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user)
-3. 在 Formicary 的服务器环境中设置 `FORMICARY_GITHUB_CLIENT_ID` 为 App 设置页上的 **Client ID**，然后重启 Formicary。
+3. 在 Formicary 控制台打开「集成设置」，填入 App 设置页上的 **Client ID** 并保存，设置立即生效。留空保存会回退到服务端环境变量 `FORMICARY_GITHUB_CLIENT_ID`。更换生效的 Client ID 后需要重新授权。
 
 公开仓库可直接导入。GitHub 授权绑定当前 Formicary 登录会话，访问令牌保存在服务端内存。可在导入或升级界面断开授权，令牌过期或服务重启后需重新授权。
 
@@ -33,3 +33,7 @@ API：登录后向 `POST /api/chambers/import` 提交 JSON：
 分支查询接口：登录后向 `POST /api/chambers/github/branches` 提交 `{"repository":"owner/repo"}`，返回 `branches` 和 `default_branch`。查询通过 Git 读取远端引用，不下载仓库内容，超时为 30 秒。
 
 GitHub 授权接口为 `/api/chambers/github/account`，需要 Formicary 登录会话。使用 `GET` 查询状态，`POST` 发起授权，`PATCH` 根据返回的 `retry_after` 秒数轮询，`DELETE` 断开授权。分支查询、导入和升级通过同一 Formicary 会话读取授权。
+
+## 自动部署
+
+需要在 GitHub Actions 通过 CI 后自动发布时，参见 [Chamber 自动部署](github-actions-deploy.zh-CN.md)。

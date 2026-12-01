@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::{
     fs,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -28,24 +28,153 @@ fn git_command(token: Option<&str>) -> Command {
         command
             .args(["-c", CREDENTIAL_HELPER, "-c", "http.followRedirects=false"])
             .current_dir("/")
-            .env("FORMICARY_GIT_TOKEN", token)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_COUNT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "https")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_SSL_NO_VERIFY")
-            .env_remove("GIT_CURL_VERBOSE");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_TRACE") {
-                command.env_remove(key);
-            }
-        }
+            .env("FORMICARY_GIT_TOKEN", token);
+        restrict_to_github(&mut command);
     }
     command
+}
+
+fn restrict_to_github(command: &mut Command) {
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_SSL_NO_VERIFY")
+        .env_remove("GIT_CURL_VERBOSE");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_TRACE") {
+            command.env_remove(key);
+        }
+    }
+}
+
+fn deployment_git(directory: &Path, token: Option<&str>) -> Command {
+    let mut command = git_command(token);
+    command.current_dir(directory).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "http.followRedirects=false",
+    ]);
+    if token.is_none() {
+        restrict_to_github(&mut command);
+        command.env_remove("FORMICARY_GIT_TOKEN");
+    }
+    command
+}
+
+pub(crate) fn check_deployment_branch(branch: &str) -> Result<(), String> {
+    let reference = format!("refs/heads/{branch}");
+    let status = Command::new("git")
+        .args(["check-ref-format", &reference])
+        .status()
+        .map_err(|_| "无法运行 Git，请检查服务器是否安装 Git。")?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| "部署分支名称无效。".into())
+}
+
+pub(crate) fn is_commit(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Keep incomplete checkouts below a staging directory so server startup cannot load them.
+pub(crate) struct DeploymentCheckout {
+    staging: PathBuf,
+}
+
+impl DeploymentCheckout {
+    pub(crate) fn download(
+        root: &Path,
+        repository: &str,
+        branch: &str,
+        commit: &str,
+        token: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let repository = repository_url(repository)?;
+        let staging = root.join(format!(".deploy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&staging).map_err(|error| error.to_string())?;
+        let checkout = Self { staging };
+        let directory = checkout.directory();
+        fs::create_dir(&directory).map_err(|error| error.to_string())?;
+        let initialized = deployment_git(&directory, None)
+            .args(["init", "--quiet", "--template="])
+            .status()
+            .map_err(|_| "无法启动 Git。")?;
+        if !initialized.success() {
+            return Err("无法初始化部署暂存目录。".into());
+        }
+        let reference = format!("refs/heads/{branch}");
+        let mut child = deployment_git(&directory, token)
+            .args([
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                "--no-tags",
+                "--",
+                &repository,
+                &reference,
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|_| "无法启动 Git 下载。")?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err("GitHub 下载失败，请检查仓库、分支和读取权限。".into()),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                _ => {
+                    stop_git(&mut child);
+                    return Err("无法在时限内完成 GitHub 下载。".into());
+                }
+            }
+        }
+
+        checkout_fetched_commit(&directory, commit).map(|matches| matches.then_some(checkout))
+    }
+
+    pub(crate) fn directory(&self) -> PathBuf {
+        self.staging.join("checkout")
+    }
+}
+
+fn checkout_fetched_commit(directory: &Path, commit: &str) -> Result<bool, String> {
+    let head = deployment_git(directory, None)
+        .args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"])
+        .output()
+        .map_err(|_| "无法读取下载的 commit。")?;
+    let actual = String::from_utf8_lossy(&head.stdout);
+    if !head.status.success() || !is_commit(actual.trim()) {
+        return Err("无法读取下载的 commit。".into());
+    }
+    if actual.trim() != commit {
+        return Ok(false);
+    }
+
+    let checked_out = deployment_git(directory, None)
+        .args(["checkout", "--quiet", "--detach", commit, "--"])
+        .status()
+        .map_err(|_| "无法检出部署 commit。")?;
+    if !checked_out.success() {
+        return Err("无法检出部署 commit。".into());
+    }
+    Ok(true)
+}
+
+impl Drop for DeploymentCheckout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.staging);
+    }
 }
 
 fn stop_git(child: &mut Child) {
@@ -159,7 +288,7 @@ impl Download {
     }
 }
 
-fn repository_url(repository: &str) -> Result<String, String> {
+pub(crate) fn repository_url(repository: &str) -> Result<String, String> {
     let repository = repository.trim();
     let path = repository
         .strip_prefix("https://github.com/")
@@ -264,7 +393,7 @@ fn parse_branches(output: &str) -> Result<Branches, String> {
     })
 }
 
-pub(super) fn valid_component(value: &str) -> bool {
+pub(crate) fn valid_component(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 100
         && !value.starts_with(['.', '-'])
@@ -283,6 +412,56 @@ mod tests {
             directory: "source".into(),
             depth: Some(1),
         }
+    }
+
+    #[test]
+    fn checks_out_only_the_commit_downloaded_from_the_bound_branch() {
+        let directory =
+            std::env::temp_dir().join(format!("formicary-exact-checkout-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&directory)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(&["init", "--quiet"]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "first",
+        ]);
+        let first = run(&["rev-parse", "HEAD"]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "latest",
+        ]);
+        let latest = run(&["rev-parse", "HEAD"]);
+        run(&["fetch", "--quiet", "--no-tags", "--", ".", "HEAD"]);
+        assert!(!checkout_fetched_commit(&directory, &first).unwrap());
+        assert!(checkout_fetched_commit(&directory, &latest).unwrap());
+        assert_eq!(run(&["rev-parse", "HEAD"]), latest);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

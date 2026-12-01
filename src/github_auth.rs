@@ -77,6 +77,20 @@ pub(crate) enum Status<'a> {
 }
 
 impl GithubAuth {
+    pub(crate) fn configure(&mut self, saved_id: Option<&str>) {
+        let client_id = saved_id
+            .map(str::to_owned)
+            .or_else(|| Self::default().client_id);
+        if self.client_id != client_id {
+            self.clear();
+            self.client_id = client_id;
+        }
+    }
+
+    pub(crate) fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
+    }
+
     pub(crate) fn status(&mut self, session: &str) -> Status<'_> {
         let now = Instant::now();
         self.sessions.retain(|_, entry| entry.expires_at() > now);

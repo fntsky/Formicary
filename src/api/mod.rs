@@ -9,6 +9,8 @@ use crate::http_types::{Request, Response};
 
 mod chambers;
 mod keys;
+mod settings;
+pub(crate) use settings::saved_client_id;
 
 const SESSION_TTL_SECONDS: u64 = 60 * 60 * 24;
 const SESSION_COOKIE: &str = "formicary_session";
@@ -101,6 +103,7 @@ pub fn handle(
         ("POST", "/api/logout") => logout(request, database, app),
         ("POST", "/api/admin/username") => change_username(request, database),
         ("POST", "/api/admin/password") => change_password(request, database, app),
+        (_, "/api/admin/integrations/github") => settings::handle(request, database, app),
         _ if keys::matches_path(&request.path) => keys::handle(request, database),
         _ if chambers::matches_path(&request.path) => {
             chambers::handle(request, database, chambers, app)

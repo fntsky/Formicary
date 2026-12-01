@@ -1,0 +1,92 @@
+name: Formicary CI and release
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Linux toolchain
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --target x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Test Formicary
+        run: |
+          bash -n deploy/update-formicary.sh
+          cargo +1.94.1 test --locked
+      - name: Package Linux release
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo +1.94.1 build --locked --release --target x86_64-unknown-linux-musl
+          npm ci --prefix ui
+          mkdir -p "${RUNNER_TEMP}/formicary-bundle" release
+          npm run build --prefix ui -- --outDir "${RUNNER_TEMP}/formicary-bundle/ui" --emptyOutDir
+          install -m 0755 target/x86_64-unknown-linux-musl/release/Formicary "${RUNNER_TEMP}/formicary-bundle/Formicary"
+          printf '%s\n' "$GITHUB_SHA" > "${RUNNER_TEMP}/formicary-bundle/REVISION"
+          sed -nE 's/^pub const LATEST_VERSION: u32 = ([0-9]+);$/\1/p' src/migrations/mod.rs > "${RUNNER_TEMP}/formicary-bundle/DB_SCHEMA"
+          grep -qxE '[0-9]+' "${RUNNER_TEMP}/formicary-bundle/DB_SCHEMA"
+          tar -C "${RUNNER_TEMP}/formicary-bundle" -czf release/formicary-linux-x86_64.tar.gz Formicary REVISION DB_SCHEMA ui
+          read -r digest _ < <(sha256sum release/formicary-linux-x86_64.tar.gz)
+          printf '%s %s\n' "$digest" "$GITHUB_SHA" > release/formicary-linux-x86_64.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: formicary-linux-x86_64
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: formicary-production-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: formicary-linux-x86_64
+          path: release/
+      - name: Publish the tested master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)"
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo "master has advanced. Skipping release for $GITHUB_SHA."
+            exit 0
+          fi
+          tag=ci-production
+          archive=release/formicary-linux-x86_64.tar.gz
+          manifest=release/formicary-linux-x86_64.sha256
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" "$archive" "$manifest" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "Formicary CI production channel" \
+              --notes "Rolling Linux package for the latest tested master commit. The .sha256 asset identifies the current package and commit." \
+              --prerelease --latest=false
+          else
+            gh release upload "$tag" "$archive" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$tag" "$manifest" --repo "$GITHUB_REPOSITORY" --clobber
+          fi

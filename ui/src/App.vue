@@ -514,7 +514,39 @@ function keyStatusLabel(status) {
   return status === 'revoked' ? '已撤销' : '有效'
 }
 
+const githubClientId = ref('')
+const effectiveGithubClientId = ref('')
+const integrationBusy = ref(false)
+const integrationLoaded = ref(false)
+const integrationError = ref('')
+const integrationNotice = ref('')
+
+async function githubSettings(save = false) {
+  integrationBusy.value = true
+  integrationError.value = ''
+  integrationNotice.value = ''
+  try {
+    const data = await requestJson('/api/admin/integrations/github', save ? {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: githubClientId.value }),
+    } : {})
+    githubClientId.value = data.saved_client_id ?? ''
+    effectiveGithubClientId.value = data.effective_client_id ?? ''
+    integrationLoaded.value = true
+    if (save) integrationNotice.value = '设置已保存。'
+  } catch (error) {
+    integrationError.value = error.message
+  } finally {
+    integrationBusy.value = false
+  }
+}
+
 watch(activePage, (page) => {
+  if (page === 'integrations' && currentUser.value) {
+    integrationLoaded.value = false
+    githubSettings()
+  }
   if (page === 'keys' && currentUser.value) loadKeys()
 })
 
@@ -542,6 +574,7 @@ onMounted(async () => {
         <nav class="topbar-nav" aria-label="管理页面">
           <button :class="{ selected: activePage === 'chambers' || activePage === 'proxy-logs' }" @click="activePage = 'chambers'">服务管理</button>
           <button :class="{ selected: activePage === 'keys' }" @click="activePage = 'keys'">API 密钥</button>
+          <button :class="{ selected: activePage === 'integrations' }" @click="activePage = 'integrations'">集成设置</button>
           <button :class="{ selected: activePage === 'account' }" @click="activePage = 'account'">账户设置</button>
         </nav>
         <div class="topbar-user"><span class="user-avatar">{{ currentUser.slice(0, 1).toUpperCase() }}</span>{{ currentUser }}</div>
@@ -900,6 +933,27 @@ onMounted(async () => {
           <button class="danger-button" type="button" :disabled="revokingKey" @click="revokeKey">{{ revokingKey ? '正在撤销…' : '确认撤销' }}</button>
         </div>
       </dialog>
+    </main>
+
+    <main v-else-if="activePage === 'integrations'" class="dashboard-main account-main">
+      <div class="dashboard-heading"><h1>集成设置</h1></div>
+      <p v-if="integrationNotice" class="dashboard-message notice-message" role="status">{{ integrationNotice }}</p>
+      <p v-if="integrationError" class="dashboard-message error-message" role="alert">{{ integrationError }}</p>
+      <div class="account-settings-grid">
+        <section class="settings-card">
+          <div class="settings-card-heading">
+            <div><h2>GitHub 私有仓库</h2><p>使用已启用 Device Flow 的 GitHub App。更换当前 Client ID 后需要重新授权。</p></div>
+          </div>
+          <form class="auth-form" @submit.prevent="githubSettings(true)">
+            <label for="github-client-id">GitHub App Client ID</label>
+            <input id="github-client-id" v-model.trim="githubClientId" type="text" autocomplete="off" maxlength="128" :disabled="integrationBusy || !integrationLoaded" />
+            <p v-if="integrationLoaded">当前生效：<code>{{ effectiveGithubClientId || '未配置' }}</code>。留空保存将使用服务器默认配置。</p>
+            <button v-if="integrationLoaded" class="primary-button" type="submit" :disabled="integrationBusy">保存设置</button>
+            <button v-else-if="integrationError" class="refresh-button" type="button" @click="githubSettings()">重新加载</button>
+            <p v-else role="status">正在加载设置…</p>
+          </form>
+        </section>
+      </div>
     </main>
 
     <main v-else class="dashboard-main account-main">

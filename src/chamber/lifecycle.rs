@@ -175,6 +175,78 @@ impl ChamberManager {
         result
     }
 
+    pub(crate) fn deployment_version(&self, name: &str) -> Result<Option<String>, String> {
+        let base = self.root.join(name);
+        let loaded = self.chambers.iter().find(|chamber| chamber.name == name);
+        if loaded.is_none() {
+            match fs::symlink_metadata(&base) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => {}
+            }
+        }
+        let current = fs::canonicalize(base.join("current"))
+            .map_err(|_| "Chamber 尚未纳入版本管理，请先迁移旧布局。")?;
+        let commit = current
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|commit| crate::chamber::github::is_commit(commit))
+            .ok_or("无法确认 Chamber 的当前 commit。")?;
+        if !loaded.is_some_and(|chamber| chamber.directory == current)
+            || fs::canonicalize(base.join("releases").join(commit))
+                .ok()
+                .as_ref()
+                != Some(&current)
+        {
+            return Err("Chamber 的磁盘布局和运行状态不一致。".into());
+        }
+        Ok(Some(commit.to_owned()))
+    }
+
+    pub(crate) fn install_deployment(
+        &mut self,
+        name: &str,
+        staged: &Path,
+        upgrade: bool,
+        app: &App,
+    ) -> Result<(), String> {
+        if imported_chamber_name(staged)? != name {
+            return Err("部署版本的 Chamber 名称与配置不一致。".into());
+        }
+        self.install_staged(staged, upgrade.then_some(name), app)?;
+        Ok(())
+    }
+
+    fn validate_release(&self, name: &str, release: &Path) -> Result<(), String> {
+        let check_root = self.root.join(format!(".check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&check_root).map_err(|e| e.to_string())?;
+        let result = (|| {
+            let check_base = check_root.join(name);
+            fs::create_dir(&check_base).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(release, check_base.join("current"))
+                .map_err(|e| e.to_string())?;
+            let loaded =
+                Self::load_mode(&check_root, Some(name), false).map_err(|e| e.to_string())?;
+            let candidate = loaded.chambers.first().ok_or("没有找到 Chamber 配置")?;
+            let routes = candidate
+                .static_web_mounts()
+                .iter()
+                .map(|m| &m.route)
+                .chain(candidate.proxy_http_mounts().iter().map(|m| &m.route));
+            for route in routes {
+                if self.chambers.iter().filter(|c| c.name != name).any(|c| {
+                    c.static_web_mounts().iter().any(|m| &m.route == route)
+                        || c.proxy_http_mounts().iter().any(|m| &m.route == route)
+                }) {
+                    return Err(format!("路由冲突：{route}"));
+                }
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(check_root);
+        result
+    }
+
     fn install_staged(
         &mut self,
         staged: &Path,
@@ -199,7 +271,7 @@ impl ChamberManager {
             .output()
             .map_err(|e| e.to_string())?;
         let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if commit.len() != 40 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !output.status.success() || !crate::chamber::github::is_commit(&commit) {
             return Err("无法读取确切 commit".into());
         }
         let release =
@@ -207,72 +279,49 @@ impl ChamberManager {
         if release.exists() {
             return Err("该 commit 已存在".into());
         }
-        fs::create_dir_all(base.join("data")).map_err(|e| e.to_string())?;
-        fs::create_dir_all(base.join("releases")).map_err(|e| e.to_string())?;
-        fs::rename(staged, &release).map_err(|e| e.to_string())?;
-        let config = parse_chamber_file(
-            &fs::read_to_string(release.join("chamber.toml")).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        if let Some(prepare) = config.chamber.prepare {
-            let output = crate::service::shell_runner::ShellRunner::run_with_timeout(
-                &release,
-                &prepare,
-                Duration::from_secs(300),
+        let ready = (|| {
+            fs::create_dir_all(base.join("data")).map_err(|e| e.to_string())?;
+            fs::create_dir_all(base.join("releases")).map_err(|e| e.to_string())?;
+            fs::rename(staged, &release).map_err(|e| e.to_string())?;
+            let config = parse_chamber_file(
+                &fs::read_to_string(release.join("chamber.toml")).map_err(|e| e.to_string())?,
             )
-            .map_err(|e| e.to_string());
-            if !output.is_ok_and(|o| o.status.success()) {
-                let _ = fs::remove_dir_all(&release);
-                if expected.is_none() {
-                    let _ = fs::remove_dir_all(&base);
-                }
-                return Err("新版本准备或构建失败，旧版本保持运行".into());
-            }
-        }
-        // Validate using an isolated root before touching the active symlink or runtime.
-        let check_root = self.root.join(format!("check-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&check_root).map_err(|e| e.to_string())?;
-        let check_base = check_root.join(&name);
-        fs::create_dir(&check_base).map_err(|e| e.to_string())?;
-        std::os::unix::fs::symlink(&release, check_base.join("current"))
             .map_err(|e| e.to_string())?;
-        let checked = Self::load_mode(&check_root, Some(&name), false).map_err(|e| e.to_string());
-        let validation = checked.and_then(|loaded| {
-            let candidate = &loaded.chambers[0];
-            let routes = candidate
-                .static_web_mounts()
-                .iter()
-                .map(|m| &m.route)
-                .chain(candidate.proxy_http_mounts().iter().map(|m| &m.route));
-            for route in routes {
-                if self.chambers.iter().filter(|c| c.name != name).any(|c| {
-                    c.static_web_mounts().iter().any(|m| &m.route == route)
-                        || c.proxy_http_mounts().iter().any(|m| &m.route == route)
-                }) {
-                    return Err(format!("路由冲突：{route}"));
+            if let Some(prepare) = config.chamber.prepare {
+                let output = crate::service::shell_runner::ShellRunner::run_with_timeout(
+                    &release,
+                    &prepare,
+                    Duration::from_secs(300),
+                );
+                if !output.is_ok_and(|o| o.status.success()) {
+                    return Err("新版本准备或构建失败，旧版本保持运行".into());
                 }
             }
-            Ok(())
-        });
-        let _ = fs::remove_dir_all(check_root);
-        if let Err(e) = validation {
+            self.validate_release(&name, &release)
+        })();
+        if let Err(error) = ready {
             let _ = fs::remove_dir_all(&release);
             if expected.is_none() {
                 let _ = fs::remove_dir_all(&base);
             }
-            return Err(e);
+            return Err(error);
         }
         let old = fs::canonicalize(base.join("current")).ok();
         let was_stopped = self.stopped(&name);
         if expected.is_some() {
-            self.detach(&name, app)?;
+            if let Err(error) = self.detach(&name, app) {
+                let _ = fs::remove_dir_all(&release);
+                return Err(error);
+            }
         }
         let switched = self
             .point(&name, &release)
             .and_then(|_| self.activate(&name, app));
         if let Err(e) = switched {
             if let Some(old) = old {
-                self.point(&name, &old)?;
+                self.point(&name, &old)
+                    .map_err(|rollback| format!("{e}；恢复旧版本指针失败：{rollback}"))?;
+                let _ = fs::remove_dir_all(&release);
                 if was_stopped {
                     self.restore_stopped(&name)?;
                 } else if let Err(rollback) = self.activate(&name, app) {
@@ -333,7 +382,15 @@ mod tests {
         let app = App::new();
         let config = "[chamber]\nname='test'\nschema_version=1\n";
         let first = staged(&root, config);
-        manager.install_staged(&first, None, &app).unwrap();
+        assert_eq!(manager.deployment_version("test").unwrap(), None);
+        assert!(
+            manager
+                .install_deployment("wrong", &first, false, &app)
+                .is_err()
+        );
+        manager
+            .install_deployment("test", &first, false, &app)
+            .unwrap();
         let original = fs::canonicalize(root.join("test/current")).unwrap();
         fs::write(root.join("test/data/keep"), "persistent").unwrap();
         let broken = staged(
@@ -348,8 +405,11 @@ mod tests {
             original
         );
         assert!(!manager.stopped("test"));
+        assert_eq!(manager.releases("test").len(), 1);
         let second = staged(&root, &format!("{config}# new release\n"));
-        manager.install_staged(&second, Some("test"), &app).unwrap();
+        manager
+            .install_deployment("test", &second, true, &app)
+            .unwrap();
         let current = manager.chambers()[0]
             .directory
             .file_name()
@@ -357,6 +417,10 @@ mod tests {
             .to_str()
             .unwrap()
             .to_owned();
+        assert_eq!(
+            manager.deployment_version("test").unwrap().as_deref(),
+            Some(current.as_str())
+        );
         assert!(manager.delete_release("test", &current).is_err());
         manager
             .delete_release("test", original.file_name().unwrap().to_str().unwrap())

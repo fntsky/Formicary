@@ -24,6 +24,7 @@ use crate::{
     api,
     auth::{KeyAuthentication, authenticate_key},
     chamber::ChamberManager,
+    deployment::{self, Deployments},
     github_auth::GithubAuth,
     migrations,
     proxy_http::{ProxyIdentity, ProxyMount},
@@ -64,11 +65,12 @@ struct HttpState {
     app: App,
     runtime: Arc<Mutex<RuntimeState>>,
     database_path: PathBuf,
+    deployments: Option<Arc<Deployments>>,
 }
 
-struct RuntimeState {
+pub(crate) struct RuntimeState {
     database: Connection,
-    chambers: ChamberManager,
+    pub(crate) chambers: ChamberManager,
 }
 
 impl App {
@@ -281,10 +283,18 @@ fn run_server(app: &App) -> io::Result<()> {
         .build()?;
 
     let config = load_config()?;
+    let deployments = env::var_os("FORMICARY_DEPLOY_CONFIG")
+        .map(|path| Deployments::load(&PathBuf::from(path), &config.chambers_dir).map(Arc::new))
+        .transpose()?;
     let chambers = ChamberManager::load(&config.chambers_dir)
         .map_err(|error| io::Error::other(format!("could not load Chambers: {error}")))?;
     let database = initialize(&config)
         .map_err(|error| io::Error::other(format!("could not initialize application: {error}")))?;
+    app.github_auth().configure(
+        api::saved_client_id(&database)
+            .map_err(io::Error::other)?
+            .as_deref(),
+    );
     let listener = TcpListener::bind((config.host.as_str(), config.port))?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
@@ -334,6 +344,7 @@ fn run_server(app: &App) -> io::Result<()> {
         app: app.clone(),
         runtime: Arc::clone(&runtime_state),
         database_path: config.database_path.clone(),
+        deployments,
     });
     let server_result = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -433,8 +444,14 @@ async fn dispatch_request(
     let app = state.app;
     let runtime = state.runtime;
     let database_path = state.database_path;
+    let deployments = state.deployments;
 
     let response = tokio::task::spawn_blocking(move || {
+        if let Some(name) = deployment::target_name(&request.path) {
+            return deployments.as_ref().map_or_else(deployment::disabled, |deployments| {
+                deployments.handle(&request, name, &app, &runtime)
+            });
+        }
         if !api::is_api_path(&request.path) {
             let mounts = match app.mounts.read() {
                 Ok(m) => (m.static_directories.clone(), m.proxy_http.clone()),
