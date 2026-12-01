@@ -18,9 +18,11 @@ test -x "$previous/Formicary"
 
 stage=$(mktemp -d "$state/.update.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+# The rolling GitHub asset URLs are reused by successive releases.
+request_id=$(date +%s%N)
 download() {
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --header 'Cache-Control: no-cache' --connect-timeout 10 --max-time 150 --output "$2" "$release_url/$1"
+    --header 'Cache-Control: no-cache' --connect-timeout 10 --max-time 150 --output "$2" "$release_url/$1?formicary-update=$request_id"
 }
 download "$manifest" "$stage/manifest"
 read -r digest revision extra < "$stage/manifest"
@@ -43,7 +45,7 @@ test -x "$stage/release/Formicary"
 test -f "$stage/release/ui/index.html"
 test "$(< "$stage/release/REVISION")" = "$revision"
 head=$(curl --fail --silent --show-error --proto '=https' \
-  --header 'Cache-Control: no-cache' --connect-timeout 10 --max-time 20 "$ref_url" \
+  --header 'Cache-Control: no-cache' --connect-timeout 10 --max-time 20 "$ref_url?formicary-update=$request_id" \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["object"]["sha"])')
 if [[ "$head" != "$revision" ]]; then
   echo "Production branch advanced past $revision. Waiting for its tested package."

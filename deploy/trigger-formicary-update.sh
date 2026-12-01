@@ -9,8 +9,17 @@ if [[ ! "${SSH_ORIGINAL_COMMAND:-}" =~ ^deploy\ ([0-9a-f]{40})$ ]]; then
 fi
 expected=${BASH_REMATCH[1]}
 
-sudo -n systemctl start formicary-ci-update.service
-current=$(cat -- "$state/current/REVISION")
+for attempt in {1..7}; do
+  sudo -n systemctl start formicary-ci-update.service
+  current=$(cat -- "$state/current/REVISION")
+  if [[ "$current" == "$expected" ]]; then
+    break
+  fi
+  if (( attempt < 7 )); then
+    echo "Waiting for the release assets for $expected."
+    sleep 5
+  fi
+done
 if [[ "$current" != "$expected" ]]; then
   echo "Expected Formicary $expected, but $current is active. Check formicary-ci-update.service." >&2
   exit 1
